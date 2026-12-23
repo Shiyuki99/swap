@@ -1,10 +1,15 @@
 const express = require('express');
+const os = require('os');
 const path = require('path');
 const rateLimit = require('express-rate-limit');
-const { StatsStore } = require('./stats-store');
+const { createStatsStore } = require('./stats-store');
+const { createSessionStore } = require('./session-store');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+
+// Vercel terminates TLS at its proxy; trust the first forwarded hop for req.ip.
+app.set('trust proxy', 1);
 
 // ============================================================================
 // IN-MEMORY SESSION STORE
@@ -16,14 +21,11 @@ const sessions = new Map();
 // Auto-cleanup expired sessions every minute (5 minute TTL)
 const SESSION_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const MAX_SESSIONS = 10000; // Safe cap for 2 vCPUs / 4 GB VPS (~10 MB max)
+const sessionStore = createSessionStore({ sessions, sessionTtlMs: SESSION_TTL_MS });
 const cleanupTimer = setInterval(() => {
-   const now = Date.now();
-   for (const [id, session] of sessions) {
-      if (now - session.createdAt > SESSION_TTL_MS) {
-         sessions.delete(id);
-         console.log(`[CLEANUP] Expired session: ${id}`);
-      }
-   }
+   sessionStore.cleanupExpired().catch((error) => {
+      console.error('[CLEANUP] Failed to remove expired sessions:', error);
+   });
 }, 60 * 1000); // Every 1 minute
 cleanupTimer.unref();
 
@@ -34,10 +36,16 @@ function stopCleanup() {
 // ============================================================================
 // ANALYTICS & TRACKING
 // ============================================================================
-const statsFile = process.env.SWAP_STATS_FILE || path.join(__dirname, 'stats.json');
-app.locals.statsStore = new StatsStore(statsFile);
+// On Vercel the deployment bundle is read-only; use writable /tmp as a best-effort fallback.
+const statsFile = process.env.SWAP_STATS_FILE
+   || (process.env.VERCEL ? path.join(os.tmpdir(), 'swap-stats.json') : path.join(__dirname, 'stats.json'));
+app.locals.statsStore = createStatsStore({ filePath: statsFile });
 
-const LATEST_APP_VERSION = '1.1.0+6'; // Defines current version
+const LATEST_APP_VERSION = '1.1.1+7'; // Defines current version
+
+// Latest release APK (CI publishes swapapp.apk on version tags). Override with SWAP_APK_URL if needed.
+const APK_DOWNLOAD_URL = process.env.SWAP_APK_URL
+   || 'https://github.com/Shiyuki99/swap/releases/latest/download/swapapp.apk';
 
 // ============================================================================
 // MIDDLEWARE
@@ -191,8 +199,8 @@ function validateAndSanitizeProfile(rawProfile) {
    };
 }
 
-function getAuthorizedSession(sessionId, signature) {
-   const session = sessions.get(sessionId);
+async function getAuthorizedSession(sessionId, signature) {
+   const session = await sessionStore.get(sessionId);
 
    if (!session) {
       return { status: 404, error: 'Session not found' };
@@ -224,16 +232,31 @@ function renderJsonSessionError(res, { status, error }) {
 }
 
 function authorizeSession(renderError) {
-   return (req, res, next) => {
-      const result = getAuthorizedSession(req.params.sessionId, req.query.sig);
+   return async (req, res, next) => {
+      try {
+         const result = await getAuthorizedSession(req.params.sessionId, req.query.sig);
 
-      if (result.status !== 200) {
-         return renderError(res, result);
+         if (result.status !== 200) {
+            return renderError(res, result);
+         }
+
+         req.swapSession = result.session;
+         try {
+            await req.app.locals.statsStore.incrementGetSession();
+         } catch (statsError) {
+            console.error('[STATS] Failed to record session read:', statsError);
+         }
+         next();
+      } catch (error) {
+         console.error('[SESSION] Lookup failed:', error);
+         if (renderError === renderJsonSessionError) {
+            return res.status(503).json({ error: 'Session service unavailable' });
+         }
+         return res.status(503).render('error', {
+            title: 'Service Unavailable',
+            message: 'Could not load this swap session. Please try again.',
+         });
       }
-
-      req.swapSession = result.session;
-      req.app.locals.statsStore.incrementGetSession();
-      next();
    };
 }
 
@@ -248,7 +271,7 @@ app.get('/', viewLimiter, (req, res) => {
 
 // POST /api/session — Mobile app creates a session
 // Body: { sessionId, token, profile }
-app.post('/api/session', sessionCreateLimiter, (req, res) => {
+app.post('/api/session', sessionCreateLimiter, async (req, res) => {
    const { sessionId, token, profile } = req.body;
 
    if (!sessionId || !token || !profile) {
@@ -266,28 +289,42 @@ app.post('/api/session', sessionCreateLimiter, (req, res) => {
       });
    }
 
-   if (sessions.size >= MAX_SESSIONS) {
+   try {
+      const activeCount = await sessionStore.size();
+      if (activeCount >= MAX_SESSIONS) {
+         return res.status(503).json({
+            error: 'Server is at capacity. Try again later.'
+         });
+      }
+
+      const created = await sessionStore.set(sessionId, {
+         token,
+         profile: cleanProfile,
+         createdAt: Date.now(),
+      });
+
+      if (!created) {
+         return res.status(409).json({
+            error: 'Session ID already exists. Please regenerate and retry.'
+         });
+      }
+   } catch (error) {
+      console.error('[SESSION] Failed to store session:', error);
       return res.status(503).json({
-         error: 'Server is at capacity. Try again later.'
+         error: 'Session service unavailable. Try again later.'
       });
    }
 
-   if (sessions.has(sessionId)) {
-      return res.status(409).json({
-         error: 'Session ID already exists. Please regenerate and retry.'
-      });
+   try {
+      await req.app.locals.statsStore.incrementPostApiSession();
+   } catch (statsError) {
+      console.error('[STATS] Failed to record session creation:', statsError);
    }
 
-   // Store session
-   sessions.set(sessionId, {
-      token,
-      profile: cleanProfile,
-      createdAt: Date.now(),
-   });
+   console.log(`[SESSION] Created: ${sessionId} for "${cleanProfile.name}"`);
 
-   req.app.locals.statsStore.incrementPostApiSession();
-
-   console.log(`[SESSION] Created: ${sessionId} for "${cleanProfile.name}" (${sessions.size} active)`);
+   // Opportunistically sweep expired sessions on long-lived/serverless hosts.
+   sessionStore.cleanupExpired().catch(() => {});
 
    res.status(201).json({
       success: true,
@@ -360,42 +397,74 @@ app.get('/api/session/:sessionId', viewLimiter, authorizeSession(renderJsonSessi
 });
 
 // DELETE /api/session/:sessionId — Mobile app cancels a session
-app.delete('/api/session/:sessionId', viewLimiter, (req, res) => {
+app.delete('/api/session/:sessionId', viewLimiter, async (req, res) => {
    const { sessionId } = req.params;
    const { sig } = req.query;
 
-   const session = sessions.get(sessionId);
+   try {
+      const session = await sessionStore.get(sessionId);
 
-   if (!session) {
-      return res.status(404).json({ error: 'Session not found' });
+      if (!session) {
+         return res.status(404).json({ error: 'Session not found' });
+      }
+
+      if (session.token !== sig) {
+         return res.status(403).json({ error: 'Invalid token' });
+      }
+
+      await sessionStore.delete(sessionId);
+      console.log(`[SESSION] Cancelled: ${sessionId}`);
+
+      res.json({ success: true });
+   } catch (error) {
+      console.error('[SESSION] Failed to cancel session:', error);
+      return res.status(503).json({ error: 'Session service unavailable. Try again later.' });
    }
-
-   if (session.token !== sig) {
-      return res.status(403).json({ error: 'Invalid token' });
-   }
-
-   sessions.delete(sessionId);
-   console.log(`[SESSION] Cancelled: ${sessionId} (${sessions.size} active)`);
-
-   res.json({ success: true });
 });
 
 // GET /api/stats — View tracking data (JSON)
-app.get('/api/stats', viewLimiter, (req, res) => {
-   res.json(req.app.locals.statsStore.snapshot());
+app.get('/api/stats', viewLimiter, async (req, res) => {
+   try {
+      res.json(await req.app.locals.statsStore.snapshot());
+   } catch (error) {
+      console.error('[STATS] Failed to read statistics:', error);
+      res.status(503).json({ error: 'Statistics storage unavailable' });
+   }
 });
 
 // GET /stats — View tracking data (UI)
-app.get('/stats', viewLimiter, (req, res) => {
-   res.render('stats', {
-      stats: req.app.locals.statsStore.snapshot(),
-   });
+app.get('/stats', viewLimiter, async (req, res) => {
+   try {
+      res.render('stats', {
+         stats: await req.app.locals.statsStore.snapshot(),
+      });
+   } catch (error) {
+      console.error('[STATS] Failed to read statistics:', error);
+      res.status(503).render('error', {
+         title: 'Service Unavailable',
+         message: 'Could not load usage statistics. Please try again.',
+      });
+   }
 });
 
 // Health check
-app.get('/health', (req, res) => {
-   res.json({ status: 'ok', sessions: sessions.size });
+app.get('/health', async (req, res) => {
+   let sessionCount;
+   try {
+      sessionCount = await sessionStore.size();
+   } catch (error) {
+      console.error('[HEALTH] Session store unavailable:', error);
+      return res.status(503).json({ status: 'unavailable', error: 'Session service unavailable' });
+   }
+   res.json({ status: 'ok', sessions: sessionCount });
 });
+
+// GET /download/android (alias /download/apk) — redirect to the latest release APK
+function redirectToApk(req, res) {
+   res.redirect(302, APK_DOWNLOAD_URL);
+}
+app.get('/download/android', redirectToApk);
+app.get('/download/apk', redirectToApk);
 
 // ============================================================================
 // APP UPDATE ENDPOINTS
@@ -441,6 +510,7 @@ app.get('/api/check-update', (req, res) => {
       return res.json({
          updateAvailable: clientVersion !== LATEST_APP_VERSION,
          latestVersion: LATEST_APP_VERSION,
+         apkUrl: APK_DOWNLOAD_URL,
       });
    }
 
@@ -450,6 +520,7 @@ app.get('/api/check-update', (req, res) => {
    res.json({
       updateAvailable,
       latestVersion: LATEST_APP_VERSION,
+      apkUrl: APK_DOWNLOAD_URL,
    });
 });
 
@@ -472,4 +543,4 @@ if (require.main === module) {
    startServer();
 }
 
-module.exports = { app, sessions, startServer, stopCleanup };
+module.exports = { app, sessions, sessionStore, startServer, stopCleanup, APK_DOWNLOAD_URL };

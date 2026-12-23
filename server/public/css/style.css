@@ -57,11 +57,13 @@ body {
 .page-container {
   width: 100%;
   max-width: 480px;
+  min-width: 0;
   min-height: 100vh;
-  padding: 24px 0;
+  padding: 24px clamp(12px, 4vw, 24px);
   display: flex;
   flex-direction: column;
   align-items: center;
+  overflow-wrap: anywhere;
 }
 
 /* ---------- Header ---------- */
@@ -69,6 +71,7 @@ body {
   text-align: center;
   width: 100%;
   margin-bottom: 24px;
+  min-width: 0;
 }
 
 .header__title {
@@ -101,6 +104,8 @@ body {
 .social-section {
   text-align: center;
   margin-bottom: 16px;
+  width: 100%;
+  min-width: 0;
 }
 
 .social-section__title {
@@ -113,13 +118,15 @@ body {
 .social-icons-row {
   display: flex;
   justify-content: center;
-  gap: 14px;
+  gap: clamp(8px, 3vw, 14px);
   flex-wrap: wrap;
+  max-width: 100%;
 }
 
 .social-icon {
-  width: 52px;
-  height: 52px;
+  width: clamp(44px, 11vw, 52px);
+  height: clamp(44px, 11vw, 52px);
+  flex: 0 0 auto;
   cursor: pointer;
   position: relative;
   transition: transform 0.15s ease, opacity 0.15s ease;
@@ -169,14 +176,17 @@ body {
 .username-row {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: clamp(8px, 3vw, 12px);
   width: 100%;
-  padding: 0 24px;
+  min-width: 0;
+  padding: 0;
   margin-top: 24px;
 }
 
 .username-input {
-  flex: 1;
+  flex: 1 1 auto;
+  min-width: 0;
+  width: 100%;
   font-family: 'Inter', sans-serif;
   font-size: 16px;
   font-weight: 400;
@@ -199,11 +209,14 @@ body {
   color: var(--light-text);
   border: none;
   border-radius: 12px;
-  padding: 14px 20px;
+  padding: 14px clamp(12px, 4vw, 20px);
   cursor: pointer;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 8px;
+  flex-shrink: 0;
+  max-width: 100%;
   transition: opacity 0.15s ease, transform 0.1s ease;
   text-decoration: none;
 }
@@ -219,8 +232,24 @@ body {
 
 .btn--open {
   background-color: var(--open-bg);
-  min-width: 100px;
+  min-width: 96px;
   justify-content: center;
+}
+
+.btn--android {
+  background-color: var(--button-bg);
+  width: 100%;
+  max-width: 280px;
+  white-space: normal;
+  text-align: center;
+}
+
+.download-row {
+  display: flex;
+  justify-content: center;
+  width: 100%;
+  margin-top: 16px;
+  padding: 0;
 }
 
 .btn--open:disabled,
@@ -292,9 +321,9 @@ body {
 
 /* ---------- Responsive ---------- */
 @media (max-width: 360px) {
-  .social-icon {
-    width: 42px;
-    height: 42px;
+  .page-container {
+    padding-left: 10px;
+    padding-right: 10px;
   }
 
   .header__title {
@@ -303,5 +332,14 @@ body {
 
   .header__name {
     font-size: 20px;
+  }
+
+  .username-input {
+    padding: 12px 12px;
+    font-size: 15px;
+  }
+
+  .btn {
+    font-size: 15px;
   }
 }

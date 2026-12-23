@@ -40,6 +40,7 @@ async function request(listener, method, route, body) {
       res.on('data', (chunk) => { responseBody += chunk; });
       res.on('end', () => resolve({
         statusCode: res.statusCode,
+        headers: res.headers,
         body: responseBody,
       }));
     });
@@ -172,6 +173,58 @@ describe('session-only HTTP statistics', { concurrency: 1 }, () => {
       assert.match(response.body, /GET session/);
       assert.doesNotMatch(response.body, /App Opens/i);
       assert.doesNotMatch(response.body, /Unique Users/i);
+    });
+  });
+
+  test('redirects Android download endpoints to the release APK', async () => {
+    await withServer(async ({ listener }) => {
+      const response = await request(listener, 'GET', '/download/android');
+      const aliasResponse = await request(listener, 'GET', '/download/apk');
+
+      assert.equal(response.statusCode, 302);
+      assert.match(response.headers.location, /github\.com\/Shiyuki99\/swap\/releases\/latest\/download\/swapapp\.apk$/);
+      assert.equal(aliasResponse.statusCode, 302);
+      assert.equal(aliasResponse.headers.location, response.headers.location);
+    });
+  });
+
+  test('check-update includes the Android APK URL', async () => {
+    await withServer(async ({ listener }) => {
+      const response = await request(listener, 'GET', '/api/check-update?version=1.0.0%2B5');
+
+      assert.equal(response.statusCode, 200);
+      const body = JSON.parse(response.body);
+      assert.equal(body.updateAvailable, true);
+      assert.equal(body.latestVersion, '1.1.1+7');
+      assert.match(body.apkUrl, /releases\/latest\/download\/swapapp\.apk$/);
+    });
+  });
+
+  test('session view exposes Android download and responsive layout assets', async () => {
+    await withServer(async ({ listener }) => {
+      sessions.set('mobile-session', {
+        token: 'mobile-token',
+        profile: {
+          id: 'mobile-profile',
+          name: 'Mobile User',
+          socialLinks: { github: 'mobile' },
+        },
+        createdAt: Date.now(),
+      });
+
+      const page = await request(listener, 'GET', '/view/mobile-session?sig=mobile-token');
+      assert.equal(page.statusCode, 200);
+      assert.match(page.body, /href="\/download\/android"/);
+      assert.match(page.body, /Get it on Android/);
+
+      const css = await request(listener, 'GET', '/css/style.css');
+      assert.equal(css.statusCode, 200);
+      assert.match(css.body, /min-width:\s*0/);
+      assert.match(css.body, /clamp\(/);
+
+      const assetlinks = await request(listener, 'GET', '/.well-known/assetlinks.json');
+      assert.equal(assetlinks.statusCode, 200);
+      assert.match(assetlinks.body, /com\.shiyuki\.swap/);
     });
   });
 

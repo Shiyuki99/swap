@@ -93,7 +93,7 @@ class _HomeScreenState extends State<HomeScreen> {
       return;
     }
 
-    // Expected format: swapapp.ddns.net/view/{sessionId}?sig={secret}
+    // Expected format: swapapp-web.vercel.app/view/{sessionId}?sig={secret}
     final pathSegments = uri.pathSegments;
     int viewIndex = pathSegments.indexOf('view');
 
@@ -143,9 +143,10 @@ class _HomeScreenState extends State<HomeScreen> {
         final data = jsonDecode(response.body);
         final bool updateAvailable = data['updateAvailable'] ?? false;
         final String latestVersion = data['latestVersion'] ?? 'Unknown';
+        final String? apkUrl = data['apkUrl'] as String?;
 
         if (updateAvailable && mounted) {
-          _showUpdateDialog(latestVersion);
+          _showUpdateDialog(latestVersion, apkUrl);
         }
       }
     } catch (e) {
@@ -153,7 +154,7 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  void _showUpdateDialog(String latestVersion) {
+  void _showUpdateDialog(String latestVersion, [String? apkUrl]) {
     showDialog(
       context: context,
       barrierDismissible: false,
@@ -168,10 +169,10 @@ class _HomeScreenState extends State<HomeScreen> {
             child: const Text('LATER'),
           ),
           TextButton(
-            // Since we're not on the app store yet, send them to the web server index or github
+            // Downloads the latest release APK (or falls back to the server's download route).
             onPressed: () async {
               Navigator.pop(context);
-              final url = Uri.parse(swapBaseUrl);
+              final url = Uri.parse(apkUrl ?? '$swapBaseUrl/download/android');
               try {
                 await launchUrl(url, mode: LaunchMode.externalApplication);
               } catch (e) {

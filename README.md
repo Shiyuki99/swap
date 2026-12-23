@@ -117,7 +117,8 @@ Node.js + Express companion web server for temporary profile sharing, app update
 | `GET` | `/view/:sessionId` | View shared profile page |
 | `GET` | `/api/session/:sessionId` | Read session data as JSON (mobile fallback) |
 | `DELETE` | `/api/session/:id` | Cancel a session |
-| `GET` | `/api/check-update` | Check for app updates |
+| `GET` | `/api/check-update` | Check for app updates (includes `apkUrl`) |
+| `GET` | `/download/android` | Redirect to the latest Android APK release (`/download/apk` alias) |
 | `GET` | `/api/stats` | View public session counters as JSON |
 | `GET` | `/stats` | View public session counters as HTML |
 | `GET` | `/health` | Health check |
@@ -136,7 +137,13 @@ The server listens on `PORT` (env) or port 3000, bound to `0.0.0.0`.
 
 ### Deployment
 
-The server is designed to be deployed on Render or any Node.js host. Just set the `PORT` environment variable and run `npm start`.
+Production runs on Vercel at **https://swapapp-web.vercel.app** (project `swap-web`, root directory `server/`; former alias `swap-web-chi.vercel.app` remains attached as legacy). `server/vercel.json` rewrites all routes to the Express app exported by `server/api/index.js`.
+
+- **Sessions:** locally and on long-lived Node hosts (Render/VPS) sessions live in memory with a 5 minute TTL. On Vercel, connect the private Vercel Blob store (`swap-web-store`) so `BLOB_READ_WRITE_TOKEN` (or `BLOB_STORE_ID` + `VERCEL_OIDC_TOKEN`) is set; serverless sessions are then stored in Redis-free private Blob storage and shared across instances. Without blob credentials a serverless deployment falls back to per-instance memory and sessions may 404 across invocations.
+- **Stats:** `stats.json` stays the default locally and on long-lived hosts (override with `SWAP_STATS_FILE`). On Vercel the two aggregate counters are stored in the same private Blob store at `swap/stats.json` using ETag conditional writes, so they persist across serverless instances. Without blob credentials on Vercel the file store falls back to `/tmp/swap-stats.json` (best effort only).
+- **Android downloads:** `/download/android` redirects to the latest GitHub release asset (`https://github.com/Shiyuki99/swap/releases/latest/download/swapapp.apk`). Override with `SWAP_APK_URL` if the APK moves. The mobile app's update check returns this URL as `apkUrl`.
+- **App Links:** `https://swapapp-web.vercel.app/.well-known/assetlinks.json` is served by the server; keep its package name and signing fingerprints in sync with the release keystore.
+- **Render/VPS fallback:** set `PORT` and run `npm start`.
 
 ---
 
@@ -145,8 +152,8 @@ The server is designed to be deployed on Render or any Node.js host. Just set th
 A GitHub Actions workflow automatically builds a signed release APK when a version tag is pushed:
 
 ```bash
-git tag v1.1.0
-git push origin main v1.1.0
+git tag v1.1.1
+git push origin main v1.1.1
 ```
 
 The keystore is stored as GitHub Secrets (`KEYSTORE_BASE64`, `STORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`) and decoded at build time.
